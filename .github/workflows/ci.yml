@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    name: core (${{ matrix.cc }}, Release)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc,   cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libboost-dev liburing-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DHFT_MARCH_NATIVE=OFF
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+      - name: Build (core, tests, benchmarks incl. io_uring loopback)
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Benchmark smoke test (functional only, shared runner: numbers are meaningless)
+        run: ./build/bench_core --msgs 100000 --warmup 20000 --ring-msgs 50000 --tput-msgs 2000000
+
+  sanitizers:
+    name: core tests (${{ matrix.san }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        san: [ "thread", "address,undefined" ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+      - name: Configure and build
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHFT_MARCH_NATIVE=OFF
+          -DHFT_SANITIZER="${{ matrix.san }}" && cmake --build build --target core_tests
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  experimental:
+    # The experimental part (no CUDA on the runner) is built but its tests are not run: it has not
+    # been verified on Linux in CI yet, so this job must not block the core.
+    name: experimental (build only)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libboost-dev libssl-dev
+      - name: Configure and build
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DHFT_MARCH_NATIVE=OFF
+          -DHFT_BUILD_EXPERIMENTAL=ON -DHFT_BUILD_TESTS=ON && cmake --build build

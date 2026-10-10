@@ -25,14 +25,17 @@ ncu_*
 Thumbs.db
 
 # Misc
+logs/
+results/*/
+build-bench/
 *.log
 *.tmp
 .cache/
 
 # Third-party / external toolchain
-# Boost-Header liegen AUSSERHALB des Repos unter C:\Libraries\boost_1_90_0
-# und werden ueber find_package(Boost HINTS ...) gefunden.
-# Wenn jemand sie lokal in third_party/ klont, gehoert das nicht ins Repo.
+# Boost headers live OUTSIDE the repo (e.g. C:\Libraries\boost_1_90_0) and are
+# found via find_package(Boost HINTS ...).
+# If someone clones them locally into third_party/, they do not belong in the repo.
 third_party/
 third-party/test_gdi.obj
 

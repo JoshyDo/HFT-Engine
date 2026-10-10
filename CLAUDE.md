@@ -4,27 +4,29 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-C++20 low-latency trading engine: market-data ingestion (WebSocket/JSON, UDP multicast/SBE, TCP), a GPU (CUDA) Bellman-Ford arbitrage detector over a CSR graph, a small DSL (lexer → parser → compiler → VM), a write-ahead log, and order execution. The README documents the TCP-loopback latency benchmark (io_uring SQPOLL, ~2.3 µs T2T). The target environment is Linux (io_uring, thread pinning, RDTSC); development may also happen on macOS (arm64), where `liburing` and CUDA are unavailable, so `benchmark_tcp_loopback` and the CUDA targets cannot build there.
+C++20 low-latency components with a strict split:
+
+- **Core** (default build): `include/spsc_ringbuffer.hpp`, `include/order_book.hpp` (flat, allocation-free book), `include/sbe_parser.hpp`, `include/hft_timing.hpp` (serialised TSC timing, calibration, percentiles), `src/bench_core.cpp`, and the Linux-only `src/benchmark_tcp_loopback.cpp` (io_uring SQPOLL). No GPU, Boost (except the loopback benchmark's socket setup) or simdjson on this path.
+- **Experimental** (`-DHFT_BUILD_EXPERIMENTAL=ON`): CUDA Bellman-Ford arbitrage, DSL, WebSocket/UDP feeds, WAL, TLS execution engine, `src/main.cpp` (`hft_engine`). Needs Boost, OpenSSL, optionally CUDA.
+
+The target environment is x86-64 Linux (io_uring, pinning, invariant TSC). On macOS arm64 everything in core builds and runs, but timing is coarse (functional checks only) and `benchmark_tcp_loopback` and CUDA are unavailable.
 
 ## Build & test
 
 ```bash
-mkdir -p build && cd build
-cmake ..            # fetches GoogleTest 1.14 and simdjson 3.10.1 via FetchContent; needs Boost headers, optionally OpenSSL
-make -j$(nproc)
-./unit_tests                              # all tests
-./unit_tests --gtest_filter='Suite.Case'  # single test
-./hft_engine --help                       # main binary modes (see below)
+cmake -S . -B build                        # Release by default; -DHFT_MARCH_NATIVE=OFF for portable binaries
+cmake --build build -j
+ctest --test-dir build                     # or: ./build/core_tests --gtest_filter='OrderBook.*'
+./build/bench_core --mode all --core 2 --prod-core 3   # see scripts/run_benchmarks.sh and docs/linux-setup.md for real runs
 ```
 
-Targets: `core_lib` (static), `hft_engine`, `unit_tests`, `benchmark_parsers`, `benchmark_tcp_loopback` (links `uring`). There is no lint target; formatting is `.clang-format` (Google-based, 4-space, 120 cols).
+- Sanitizers: `-DHFT_SANITIZER=thread` or `-DHFT_SANITIZER=address,undefined` (used in CI for `core_tests`).
+- Flags are applied per target (`hft_target_defaults` / `hft_target_production` in CMakeLists.txt), not globally: `-Wall -Wextra -Wpedantic -Werror`, `-fno-rtti` on production targets only (GoogleTest needs RTTI). `-ffast-math` is intentionally not used.
+- Experimental build: `-DHFT_BUILD_EXPERIMENTAL=ON` adds `hft_experimental`, `hft_engine`, `experimental_tests`. CUDA is auto-detected (`HAS_CUDA`); headers touching CUDA must stay compilable without it (see the fallback stubs in `include/vram_updater.hpp` and `include/live_arbitrage.hpp`). `experimental_tests` currently fails to link on macOS (main_test.cpp, ADRP error); CI builds the experimental part on Linux without running it.
+- `hft_engine` modes (`argv[1]` in `src/main.cpp`): none/`<budget>` (demo), `e2e`, `phase7-ws [symbol]`, `phase7-udp-sbe [ip] [port]`, `phase7-live [duration_s] [min_bf_spacing_ms] [symbols]` with `--persistent` / `--v2-opt`.
+- CI: `.github/workflows/ci.yml` (gcc and clang Release + tests, TSan and ASan/UBSan on `core_tests`, experimental build-only).
 
-- Linux flags are `-Wall -Wextra -Wpedantic -Werror -O3 -march=native -ffast-math -fno-rtti`: warnings break the build and RTTI (`dynamic_cast`, `typeid`) is unavailable.
-- CUDA is auto-detected in CMakeLists.txt. If present, `HAS_CUDA` is defined and the `.cu` sources and CUDA tests (`*_test.cu`, `vram_updater_test.cpp`, `live_arbitrage_test.cpp`) are added; otherwise they are skipped. Headers that touch CUDA must stay compilable without `HAS_CUDA` (see the `cudaError_t` typedef fallback in `include/live_arbitrage.hpp`).
-- The README mentions `sudo ./run_final.sh` for the benchmark, but that script is not in the repo. The benchmark needs root for SQPOLL and IRQ affinity, and assumes fixed core pinning (engine on core 4, mock exchange on core 2, SQ threads on 3 and 5).
-- `hft_engine` modes (dispatched on `argv[1]` in `src/main.cpp`): none/`<budget>` (demo), `e2e`, `phase7-ws [symbol]`, `phase7-udp-sbe [ip] [port]`, `phase7-live [duration_s] [bf_interval_ms] [symbols]` with `--persistent` / `--v2-opt`. The VRAM budget uses suffixes such as `12G` or `4096M`.
-
-## Architecture
+## Architecture of the experimental pipeline
 
 Almost everything is header-only in `include/`, under namespace `phase7` (WAL in `phase7::wal`). `src/` holds the `.cpp`/`.cu` translation units plus the large `main.cpp` (about 1,200 lines: boot checks, mode dispatch, e2e pipeline). The "Phase N" labels in comments and docs mark development stages, so use them to find related code.
 
@@ -38,10 +40,10 @@ Data flow:
 
 Supporting pieces: `thread_pinning`, `rdtsc_timer` (cycle-accurate timing, with a non-x86 fallback), `arena` (zero-allocation hot path), `windows_lean.hpp` (the code also builds under MSVC, hence the `/W4 /WX` branch in CMake).
 
-Other directories:
-- `interview_prep/task_1_order_book/` is a standalone O(1) limit order book (`order_book.hpp`), not wired into the CMake build.
-- `logs/` holds committed benchmark and live-run outputs (`live_*.txt`), which are data, not code.
-- `dsl_engine` at the repo root is a prebuilt arm64 Mach-O binary. Do not treat it as source.
+Core pieces worth knowing:
+- `SPSCRingbuffer` keeps producer/consumer state on separate 128-byte blocks with cached peer indices; consumers that drain many items should use `consumer_available()` / `peek_at()` / `pop_consumer_acked_n()` (one release store per batch). Slot storage is 128-byte aligned so no slot straddles a cache line.
+- `hft::OrderBook` is sized once in its constructor (price levels indexed directly by integer ticks `< kLevels`, fixed order pool, open-addressing id table); `add_order`/`cancel_order` never allocate. `tests/order_book_test.cpp` checks it against a naive std::map reference on random streams, which is how a use-after-free in the original book's `cancel_order` was found.
+- `hft_timing.hpp`: always bracket timed regions with `TscClock::begin()` / `end()`, convert with `ticks_per_ns()`, and report the measured overhead; never assume a GHz constant.
 
 ## Conventions
 
