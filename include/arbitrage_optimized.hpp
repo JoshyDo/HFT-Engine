@@ -51,6 +51,8 @@ std::vector<int64_t> launch_arbitrage_detection_persistent(DeviceGraph& dg,
 // For V > 1024, the wrapper automatically falls back to the persistent variant
 // (emitting a warning to stdout).
 void launch_arbitrage_detection_micro(const DeviceGraph& dg, ArbitrageOpportunity* d_opp);
+// Same, plus cudaEvent timing, a stream sync and a stdout line (diagnostics only, not for the live loop).
+void launch_arbitrage_detection_micro_timed(const DeviceGraph& dg, ArbitrageOpportunity* d_opp);
 
 }  // namespace optimized
 }  // namespace phase7

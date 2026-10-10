@@ -3,22 +3,6 @@
 // =============================================================================
 
 #include "execution_engine.hpp"
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#ifndef _MM_PAUSE_DEFINED_HFT
-#define _MM_PAUSE_DEFINED_HFT
-static inline void _mm_pause() {
-    __asm__ __volatile__("yield" ::: "memory");
-}
-#endif
-#else
-#ifndef _MM_PAUSE_DEFINED_HFT
-#define _MM_PAUSE_DEFINED_HFT
-static inline void _mm_pause() {}
-#endif
-#endif
-
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -27,17 +11,7 @@ static inline void _mm_pause() {}
 namespace phase7 {
 
 ExecutionEngine::ExecutionEngine(const CSRGraph& g, const std::string& host, const std::string& port) : graph(g) {
-    // Initialize the JSON template for all 3 workers
-    const char* tmpl =
-        "{\"symbol\":\"           \",\"side\":\"    \",\"type\":\"MARKET\",\"quantity\":\"          \"}\n";
-    for (int i = 0; i < 3; ++i) {
-        std::memcpy(order_payload[i], tmpl, std::strlen(tmpl) + 1);
-    }
-
-    // Start 3 worker threads
-    for (int i = 0; i < 3; ++i) {
-        workers.emplace_back(&ExecutionEngine::worker_thread, this, i);
-    }
+    build_edge_orders();
 
     try {
         connect(host, port);
@@ -47,12 +21,6 @@ ExecutionEngine::ExecutionEngine(const CSRGraph& g, const std::string& host, con
 }
 
 ExecutionEngine::~ExecutionEngine() {
-    stop_workers = true;
-    cv.notify_all();
-    for (auto& w : workers) {
-        if (w.joinable()) w.join();
-    }
-
     if (connected && stream) {
         boost::system::error_code ec;
         stream->shutdown(ec);
@@ -73,6 +41,9 @@ void ExecutionEngine::connect(const std::string& host, const std::string& port) 
     }
 
     boost::beast::get_lowest_layer(*stream).connect(results);
+    // Orders are tiny and sent back-to-back: without NODELAY Nagle holds leg N+1
+    // until leg N is ACKed (up to ~40 ms with delayed ACKs).
+    boost::beast::get_lowest_layer(*stream).socket().set_option(boost::asio::ip::tcp::no_delay(true));
     stream->handshake(boost::asio::ssl::stream_base::client);
     connected = true;
     std::cout << "[ExecutionEngine] Connected to " << host << ":" << port << "\n";
@@ -111,76 +82,63 @@ const char* get_symbol(int u, int v) {
 }
 }  // namespace
 
-void ExecutionEngine::worker_thread(int worker_id) {
-    while (!stop_workers) {
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [this, worker_id] { return stop_workers || pending_tasks > worker_id; });
+// Builds the order buffer of every edge once, so the per-opportunity path does no
+// binary search over row_offsets, no symbol lookup chain, no strlen and no memcpy
+// formatting (previously ~30-100 ns per leg, redone on every dispatch).
+void ExecutionEngine::build_edge_orders() {
+    const char* tmpl =
+        "{\"symbol\":\"           \",\"side\":\"    \",\"type\":\"MARKET\",\"quantity\":\"          \"}\n";
+    const std::size_t tmpl_len = std::strlen(tmpl);
 
-        if (stop_workers) break;
+    const std::size_t num_edges = graph.col_indices.size();
+    edge_orders.assign(num_edges, EdgeOrder{});
 
-        int64_t e = edges_to_dispatch[worker_id];
-        lock.unlock();
+    for (std::size_t e = 0; e < num_edges; ++e) {
+        // Source node of edge e = the row whose [row_offsets[u], row_offsets[u+1]) contains e.
+        auto it = std::upper_bound(graph.row_offsets.begin(), graph.row_offsets.end(), static_cast<int64_t>(e));
+        const int u = static_cast<int>(std::distance(graph.row_offsets.begin(), it) - 1);
+        const int v = graph.col_indices[e];
 
-        // 1. Find source and target node
-        auto it = std::upper_bound(graph.row_offsets.begin(), graph.row_offsets.end(), e);
-        int  u  = static_cast<int>(std::distance(graph.row_offsets.begin(), it) - 1);
-        int  v  = graph.col_indices[e];
-
-        // 2. Generate symbol representation via static mapping (11 bytes padding)
-        const char* symbol_str = get_symbol(u, v);
-
-        // 3. Pointer-arithmetic Payload Formatting
-        char* payload = order_payload[worker_id];
-
-        std::memcpy(payload + 11, symbol_str, 11);
-
-        const char* side = (u < v) ? "BUY " : "SELL";
-        std::memcpy(payload + 32, side, 4);
-
-        const char* qty = "0.0010    ";
-        std::memcpy(payload + 66, qty, 10);
-
-        // 4. Dispatch via TCP/TLS
-        // In real execution, each thread would have its own SSL stream.
-        // For Phase 12 demonstration, we print concurrently.
-        std::cout << "[Parallel Worker " << worker_id << "] Dispatching Order: " << payload;
-
-        if (connected && worker_id == 0) {
-            // Only worker 0 writes to the single shared TLS stream in this demo
-            // to avoid TLS framing corruption, since we don't have 3 sockets yet.
-            boost::asio::write(*stream, boost::asio::buffer(payload, std::strlen(payload)));
-        }
-
-        active_tasks--;
+        EdgeOrder& o = edge_orders[e];
+        std::memcpy(o.payload, tmpl, tmpl_len + 1);
+        std::memcpy(o.payload + 11, get_symbol(u, v), 11);
+        std::memcpy(o.payload + 32, (u < v) ? "BUY " : "SELL", 4);
+        std::memcpy(o.payload + 66, "0.0010    ", 10);
+        o.len = tmpl_len;
     }
 }
 
 void ExecutionEngine::format_and_dispatch() {
-    // Phase 12: Parallel Dispatch
-    // We expect 3 edges in a standard crypto triangular arbitrage cycle
-    int num_to_dispatch = std::min(cycle_length, 3);
+    // A standard crypto triangular arbitrage cycle has 3 legs.
+    const int num_to_dispatch = std::min(cycle_length, 3);
 
+    // Phase 1: put every leg on the wire first (the latency-critical part).
+    int sent_edges[3];
+    int num_sent = 0;
     for (int i = 0; i < num_to_dispatch; ++i) {
-        // Reverse order is not strictly necessary anymore since they are dispatched in parallel,
-        // but we'll feed them in order of execution.
-        edges_to_dispatch[i] = cycle_buffer[cycle_length - 1 - i];
+        // Legs go out in execution order (the cycle buffer is stored reversed).
+        const int64_t e = cycle_buffer[cycle_length - 1 - i];
+        if (e < 0 || static_cast<std::size_t>(e) >= edge_orders.size()) continue;  // unresolvable edge id
+        const EdgeOrder& o = edge_orders[static_cast<std::size_t>(e)];
+        if (o.len == 0) continue;
+
+        if (connected) {
+            boost::system::error_code ec;
+            boost::asio::write(*stream, boost::asio::buffer(o.payload, o.len), ec);
+            if (ec) {
+                // Do not let a broken socket throw into the tick loop; mark it
+                // dead and keep logging so the opportunity is still visible.
+                connected = false;
+                std::cerr << "[ExecutionEngine] write failed: " << ec.message() << "\n";
+            }
+        }
+        sent_edges[num_sent++] = static_cast<int>(e);
     }
 
-    active_tasks = num_to_dispatch;
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        pending_tasks = num_to_dispatch;
-    }
-    cv.notify_all();
-
-    // Busy-wait for workers to finish formatting and dispatching
-    while (active_tasks > 0) {
-        _mm_pause();
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        pending_tasks = 0;
+    // Phase 2: logging AFTER the orders are out. iostream takes the stdio lock
+    // and may issue a syscall on a TTY; it must never sit in front of a send.
+    for (int i = 0; i < num_sent; ++i) {
+        std::cout << "[Order leg " << i << "] Dispatching Order: " << edge_orders[sent_edges[i]].payload;
     }
 }
 

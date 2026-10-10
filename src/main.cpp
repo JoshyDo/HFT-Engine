@@ -429,7 +429,7 @@ static void run_end_to_end_pipeline(uint64_t vram_budget, bool use_v2, bool ab_c
             cudaMallocHost(&h_opp, sizeof(ArbitrageOpportunity));
 
             auto t4_start = std::chrono::high_resolution_clock::now();
-            phase7::optimized::launch_arbitrage_detection_micro(dg, d_opp);
+            phase7::optimized::launch_arbitrage_detection_micro_timed(dg, d_opp);
             cudaMemcpy(h_opp, d_opp, sizeof(ArbitrageOpportunity), cudaMemcpyDeviceToHost);
             auto t4_end = std::chrono::high_resolution_clock::now();
 
@@ -606,27 +606,36 @@ int main(int argc, char** argv) {
         // Pipeline:
         //   Beast WS (Combined-Stream) → SPSC → VRAMUpdater
         //                                 ↓
-        //                            d_ring → d_tick_batch (D2D memcpy)
+        //                            d_ring (read directly by the kernel)
         //                                 ↓
         //                            tick_to_edge_update (LUT Override)
         //                                 ↓ mutates d_edge_weights[node_id]
-        //                            (1 Hz) bellman_ford_full_v2
+        //                            (on change, min. spacing bf_interval_ms) micro BF
         //                                 ↓
         //                            arbitrage_detection_v2
         //
         // CLI:
-        //   phase7-live                          -> 4 Default Symbols, 10s, 1s BF
-        //   phase7-live 30                       -> 30s, 1s BF
-        //   phase7-live 30 2000                  -> 30s, 2s BF
+        //   phase7-live                          -> default symbols, 10s, BF after every tick batch
+        //   phase7-live 30                       -> 30s, BF after every tick batch
+        //   phase7-live 30 2000                  -> 30s, BF at most every 2s (rate limit)
         //   phase7-live 30 2000 btcusdt,ethusdt  -> Explicit Symbols
         // =====================================================================
 
+        // bf_interval_ms is a MINIMUM SPACING between Bellman-Ford runs, not a
+        // timer. Default 0 = evaluate right after every tick batch that changed
+        // the weights. The previous default (1000 ms) meant a new price waited
+        // for the next 1 s window AND for yet another tick to arrive before it
+        // was evaluated: ~bf_interval/2 average tick-to-decision latency, with
+        // no upper bound when the feed went quiet. The micro kernel (V=6) costs
+        // microseconds, so there is nothing to amortise. Pass e.g. 1000 to
+        // rate-limit (it also rate-limits order dispatch: with 0, an arbitrage
+        // that persists over several ticks is dispatched on each of them).
         int duration_s     = 10;
-        int bf_interval_ms = 1000;
+        int bf_interval_ms = 0;
         if (argc > 2) duration_s = std::atoi(argv[2]);
         if (argc > 3) bf_interval_ms = std::atoi(argv[3]);
         if (duration_s <= 0) duration_s = 10;
-        if (bf_interval_ms <= 0) bf_interval_ms = 1000;
+        if (bf_interval_ms < 0) bf_interval_ms = 0;
 
         // Default: 8 high-frequency USDT cross pairs .
         // These are the most liquid spot pairs on Binance.
@@ -828,28 +837,33 @@ int main(int argc, char** argv) {
         // main thread on Core 1).
         phase7::VRAMRingConfig vram_cfg{};
         vram_cfg.worker_core_id = 4;
-        // PCIe coalescing defaults remain: hiw=128 ticks (4 KB),
-        // timeout=1 ms. Both documented in the header.
+        // PCIe coalescing: hiw=128 ticks (4 KB) stays, but the timeout is 0 here.
+        // At the 4-100 ticks/s this feed produces, coalescing saves nothing
+        // (each flush is a single small cudaMemcpyAsync) while the default 1 ms
+        // timeout made every tick that followed another within 1 ms wait for the
+        // window to expire. 0 = flush as soon as >= 1 tick is pending.
+        // Unmeasured here (no GPU): the 1 ms default was introduced against PCIe
+        // submission spikes that were attributed to the main thread's
+        // cudaDeviceSynchronize lock contention, which this path no longer has.
+        // If pcie_max regresses, raise it again (e.g. 50-100 us).
+        vram_cfg.coalesce_timeout = std::chrono::microseconds(0);
         phase7::VRAMUpdater vram_updater(ringbuffer, vram_cfg);
         vram_updater.run();
         std::cout << "[Phase7-Live] VRAMUpdater gestartet (pinned core=4, "
-                     "hiw=128, timeout=1ms)\n";
+                     "hiw=128, timeout=0)\n";
 
         // : Pinning the main scheduler to Core 1 (sibling of
         // Core 0 = OS thread). Prevents cudaStream/cudaEvent synchronizations
         // of the BF launches from causing cache contention with the WS-path.
         ::phase7::pin_current_thread_to_core(1);
 
-        // --- 3. d_tick_batch Buffer ---
-        constexpr std::size_t BATCH_CAP    = 256;
-        MarketTick*           d_tick_batch = nullptr;
-        cudaError_t           ce           = cudaMalloc(&d_tick_batch, BATCH_CAP * sizeof(MarketTick));
-        if (ce != cudaSuccess) {
-            std::cerr << "[FATAL] d_tick_batch alloc failed: " << cudaGetErrorString(ce) << "\n";
-            return 1;
-        }
+        // --- 3. (d_tick_batch removed) ---
+        // Ticks used to be copied D2D from the VRAM ring into a d_tick_batch staging
+        // buffer before the update kernel. The kernel can read the ring directly,
+        // so the copy (a driver call + a GPU copy per batch) is gone.
+        cudaError_t ce = cudaSuccess;
 
-        // --- 4. Pipeline Execution Loop with BF Cooldown ---
+        // --- 4. Pipeline Execution Loop (BF on change, min. spacing = bf_interval_ms) ---
         using clock          = std::chrono::steady_clock;
         const auto t_start   = clock::now();
         const auto t_end     = t_start + std::chrono::seconds(duration_s);
@@ -859,6 +873,7 @@ int main(int argc, char** argv) {
         int           bf_runs               = 0;
         int           total_opps            = 0;
         std::uint64_t last_seen_head        = 0;
+        bool          bf_pending            = false;  // weights changed since the last BF run
 
         // : cudaEvents for deterministic hardware-level timing.
         // e_update_* measures the accumulated Update kernel execution time per
@@ -886,80 +901,67 @@ int main(int argc, char** argv) {
             // instantaneous reaction latencies.
             _mm_pause();
             std::uint64_t new_count = vram_updater.ticks_pushed_to_vram();
-            if (new_count == last_seen_head) {
+            // Nothing new AND nothing waiting for the rate limiter -> keep spinning.
+            if (new_count == last_seen_head && !bf_pending) {
                 continue;
             }
-            std::uint64_t n = new_count - last_seen_head;
-            // Exhaustively process ALL queued ticks rather than clamping
-            // to BATCH_CAP. If > BATCH_CAP, chunk into sequential updates.
-            while (n > 0) {
-                std::uint64_t batch_n = (n > BATCH_CAP) ? BATCH_CAP : n;
+            if (new_count != last_seen_head) {
+                std::uint64_t n = new_count - last_seen_head;
 
-                // (b) VRAM-Ring → d_tick_batch via DeviceToDevice-Memcpy.
-                //     Inherently ROBUST against data races with the Updater-thread:
-                //     the counter increments monotonically and the memory copy
-                //     targets strictly up to the latest commited position.
-                //     Ring-buffer wrap-around logic: if the pending 'n' ticks
-                //     exceed the contiguous tail capacity, split into two Memcpys.
-                MarketTick*         d_ring    = vram_updater.device_ring_ptr();
-                const std::size_t   cap       = vram_updater.device_ring_capacity();
-                const std::uint64_t start_pos = (last_seen_head + (new_count - last_seen_head - n)) % cap;
+                // If the main thread fell a full ring behind, the oldest ticks are
+                // already overwritten; only the newest `cap` are still valid.
+                MarketTick*         d_ring = vram_updater.device_ring_ptr();
+                const std::size_t   cap    = vram_updater.device_ring_capacity();
+                if (n > cap) n = cap;
 
-                // Synchronize to guarantee the Updater-cudaMemcpyAsync completes
-                // BEFORE initiating ring extraction.
+                // No cudaDeviceSynchronize and no D2D copy here anymore.
                 //
-                //  final: cudaDeviceSynchronize (blocking,
-                // but executed strictly once per BF-cycle if n>0). Consistent
-                // with  specifications (5.37 ms max PCIe variance).
-                // Prior iterations utilizing per-Memcpy Event-Syncs induced
-                // 30-80 ms latency spikes due to Lock-Contention with the Updater stream.
-                cudaDeviceSynchronize();
+                // The updater enqueues its cudaMemcpyAsync(H2D) on the legacy default
+                // stream BEFORE it publishes ticks_pushed_, and this thread issues
+                // the update kernel on the same stream AFTER observing it, so
+                // stream order alone guarantees the data is in VRAM when the kernel
+                // runs. The old cudaDeviceSynchronize blocked this thread for the
+                // whole PCIe transfer and contended for the driver lock with the
+                // updater thread (the source of the 30-80 ms spikes noted earlier).
+                //
+                // Ring wrap-around: the valid range is at most two contiguous
+                // pieces; launch them oldest-first so that for duplicate node_ids
+                // the newest tick still wins (same order as before).
+                const std::uint64_t start_pos = (new_count - n) % cap;
+                const std::size_t   chunk_a =
+                    (std::min)(static_cast<std::size_t>(n), cap - static_cast<std::size_t>(start_pos));
+                const std::size_t chunk_b = static_cast<std::size_t>(n) - chunk_a;
 
-                const std::size_t chunk_a =
-                    (std::min)(static_cast<std::size_t>(batch_n), cap - static_cast<std::size_t>(start_pos));
-                const std::size_t chunk_b = static_cast<std::size_t>(batch_n) - chunk_a;
-
-                ce = cudaMemcpy(
-                    d_tick_batch, d_ring + start_pos, chunk_a * sizeof(MarketTick), cudaMemcpyDeviceToDevice);
-                if (ce != cudaSuccess) {
-                    std::cerr << "[Phase7-Live] d_tick_batch memcpy A failed: " << cudaGetErrorString(ce) << "\n";
-                    break;
-                }
-                if (chunk_b > 0) {
-                    ce = cudaMemcpy(
-                        d_tick_batch + chunk_a, d_ring, chunk_b * sizeof(MarketTick), cudaMemcpyDeviceToDevice);
-                    if (ce != cudaSuccess) {
-                        std::cerr << "[Phase7-Live] d_tick_batch memcpy B failed: " << cudaGetErrorString(ce) << "\n";
-                        break;
-                    }
-                }
-
-                // (c) Tick → CSC edge_weight dispatch
-                // : Record the start-Event strictly BEFORE the FIRST
-                // Update-Kernel within the active cooldown window. update_started_
-                // resets systematically every BF cycle.
+                // Record the start event strictly BEFORE the FIRST update kernel of
+                // this BF window (update_started_ resets every BF cycle).
                 if (!update_started_) {
                     cudaEventRecord(e_update_start, 0);
                     update_started_ = true;
                 }
                 ce = phase7::launch_tick_to_edge_update(
-                    d_tick_batch, static_cast<int>(batch_n), dg.d_csc_edge_weights, dg.d_orig_to_csc_idx, NUM_EDGES);
+                    d_ring + start_pos, static_cast<int>(chunk_a), dg.d_csc_edge_weights, dg.d_orig_to_csc_idx, NUM_EDGES);
+                if (ce == cudaSuccess && chunk_b > 0) {
+                    ce = phase7::launch_tick_to_edge_update(
+                        d_ring, static_cast<int>(chunk_b), dg.d_csc_edge_weights, dg.d_orig_to_csc_idx, NUM_EDGES);
+                }
                 if (ce != cudaSuccess) {
                     std::cerr << "[Phase7-Live] tick_to_edge_update failed: " << cudaGetErrorString(ce) << "\n";
-                    break;
+                } else {
+                    // End event directly after the final update kernel: the measured
+                    // span is now pure update-kernel time on the stream.
+                    cudaEventRecord(e_update_end, 0);
+                    total_ticks_processed += n;
+                    bf_pending = true;
                 }
-                // Record the end-Event DIRECTLY subsequent to the final Update-Kernel,
-                // ensuring the recorded duration exclusively measures kernel execution
-                // and perfectly excludes polling wait times.
-                cudaEventRecord(e_update_end, 0);
-                total_ticks_processed += batch_n;
-                n -= batch_n;
+                last_seen_head = new_count;
             }
-            last_seen_head = new_count;
 
-            // (d) BF-Cooldown: Dispatch a full run exactly once per bf_interval_ms.
+            // (d) BF dispatch: once per weight change, at most every bf_interval_ms.
+            // Fires only if weights changed since the last run (bf_pending) and the
+            // minimum spacing has elapsed. With the default spacing of 0 this runs
+            // immediately after the update kernels above, in the same iteration.
             auto t_now = clock::now();
-            if (t_now >= t_next_bf) {
+            if (bf_pending && t_now >= t_next_bf) {
                 // : update_end event already successfully recorded post-
                 // Update-Kernel. Transition directly into BF execution.
 
@@ -1000,6 +1002,7 @@ int main(int argc, char** argv) {
 
                 // Reinitialize BF-Cooldown parameters for the upcoming cycle.
                 update_started_ = false;
+                bf_pending      = false;
 
                 ++bf_runs;
                 total_opps += (converged ? 0 : 1);
@@ -1039,13 +1042,13 @@ int main(int argc, char** argv) {
         std::cout << "Total opportunities found: " << total_opps << "\n";
 
         // : Aggregated GPU execution times across all BF cycles.
-        // WARNING: total_update_ms encompasses total latency between e_update_start
-        // (prior to the first update) and e_update_end (post final update) on
-        // the default stream. This intrinsically incorporates cudaDeviceSync + D2D
-        // Memcpys. For PURE Update-Kernel profiling, employ nsys/ncu traces.
+        // NOTE: total_update_ms spans e_update_start (before the first update
+        // kernel of a BF window) to e_update_end (after the last one) on the
+        // default stream, so it can still include queueing behind the updater's
+        // H2D copies. For PURE kernel profiling, employ nsys/ncu traces.
         // total_bf_ms / total_arb_ms provide higher fidelity (isolated events).
         std::cout << "GPU times (accumulated over " << bf_runs << " BF runs):\n";
-        std::cout << "  Update-Kernel (incl. Sync+D2D, total): " << total_update_ms << " ms\n";
+        std::cout << "  Update-Kernel (total): " << total_update_ms << " ms\n";
         std::cout << "  Bellman-Ford-Micro (total): " << total_bf_ms << " ms\n";
         std::cout << "  Arbitrage-Dispatch (total): " << total_arb_ms << " ms\n";
         if (bf_runs > 0) {
@@ -1101,7 +1104,7 @@ int main(int argc, char** argv) {
 
         // (3) GPU telemetry probe (cudaEvent)
         std::cout << "  GPU (cudaEvent, hard-wall on default stream):\n";
-        std::cout << "    update (incl. Sync+D2D): " << total_update_ms << " ms total"
+        std::cout << "    update kernels: " << total_update_ms << " ms total"
                   << " / " << bf_runs << " runs = " << (bf_runs > 0 ? total_update_ms / bf_runs : 0.0) << " ms/run\n";
         std::cout << "    bellman_ford_full_v2:    " << total_bf_ms << " ms total"
                   << " / " << bf_runs << " runs = " << (bf_runs > 0 ? total_bf_ms / bf_runs : 0.0) << " ms/run\n";
@@ -1122,7 +1125,6 @@ int main(int argc, char** argv) {
         cudaEventDestroy(e_arb_start);
         cudaEventDestroy(e_arb_end);
 
-        cudaFree(d_tick_batch);
         // dg dtor inherently dispatches cudaFree across all device buffers
         return 0;
 #else

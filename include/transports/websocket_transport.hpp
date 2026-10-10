@@ -24,6 +24,15 @@
 #include "../feed_client.hpp"
 #include "../thread_pinning.hpp"
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define PHASE7_CPU_RELAX() _mm_pause()
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define PHASE7_CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define PHASE7_CPU_RELAX() ((void)0)
+#endif
+
 namespace phase7 {
 
 namespace beast     = boost::beast;
@@ -68,7 +77,18 @@ public:
                     std::fprintf(stderr, "[WSClient] WARNING: pinning to core %d failed\n", core);
                 }
             }
-            ioc_.run();
+            // Busy-poll instead of ioc_.run(). run() parks the thread in
+            // epoll_wait between ticks, so every message pays a scheduler
+            // wake-up and runs on cold caches/branch predictors (live logs:
+            // ~7 us mean ingest vs ~0.15 us for the same code hot). This thread is
+            // pinned to a dedicated core and every other hot thread in the
+            // engine already spins, so spin here too: poll() runs all ready
+            // handlers and returns immediately (epoll_wait with timeout 0).
+            // do_stop()/handle_reconnect() call ioc_.stop(), which ends the loop.
+            while (!ioc_.stopped()) {
+                ioc_.poll();
+                PHASE7_CPU_RELAX();
+            }
         });
     }
 

@@ -53,6 +53,7 @@ inline int cudaEventDestroy(int) { return 0; }
 inline int cudaMemcpyAsync(void*, const void*, size_t, int, int) { return 0; }
 inline int cudaEventRecord(int, int) { return 0; }
 inline int cudaStreamWaitEvent(int, int, int) { return 0; }
+inline int cudaEventSynchronize(int) { return 0; }
 inline int cudaMemGetInfo(size_t* free, size_t* total) { if(free)*free=1024*1024; if(total)*total=1024*1024; return 0; }
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
@@ -324,19 +325,32 @@ public:
         if (max_to_collect == 0) max_to_collect = cfg_.batch_size;
         if (max_to_collect > cfg_.batch_size) max_to_collect = cfg_.batch_size;
 
-        // 1. Drain SPSC up to max_to_collect or until empty.
-        // We ALWAYS drain up to max because the SPSC API lacks
-        // push-back. min_to_collect is thus ignored (kept for API
-        // symmetry). step_once() and loop() invoke this with min=0.
-        std::size_t n = 0;
-        for (; n < max_to_collect; ++n) {
-            const MarketTick* const t = rb_->try_peek();
-            if (t == nullptr) [[unlikely]]
-                break;
-            std::memcpy(h_staging_ + n, t, sizeof(MarketTick));
-            rb_->pop_consumer_acked();
+        // 0. Staging-buffer hazard guard: h_staging_ is a SINGLE pinned buffer and
+        //    the previous batch's cudaMemcpyAsync may still be reading it via
+        //    DMA (it was only enqueued, not completed). Overwriting it now would
+        //    corrupt/tear the previous batch under bursts. Wait for the previous
+        //    batch's event first. In the steady state (>= one tick interval since
+        //    the last flush) the copy long finished, so this is one cheap
+        //    driver query on the updater thread; the main thread is not involved.
+        {
+            const std::uint64_t ev_head = event_ring_head_.load(std::memory_order_relaxed);
+            if (ev_head != 0) {
+                cudaEventSynchronize(event_ring_[(ev_head - 1) & event_ring_mask_]);
+            }
         }
+
+        // 1. Drain the SPSC in ONE batch: a single acquire load of head_, plain
+        //    reads of the slots, and a single release store of tail_
+        //    (pop_consumer_acked_n). The old per-tick try_peek()+ack published
+        //    tail_ N times, each one invalidating the cache line the WS thread
+        //    polls on every push. min_to_collect stays ignored (no push-back).
+        const std::size_t avail = rb_->consumer_available();
+        const std::size_t n     = (std::min)(avail, max_to_collect);
         if (n == 0) return 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            std::memcpy(h_staging_ + i, rb_->peek_at(i), sizeof(MarketTick));
+        }
+        rb_->pop_consumer_acked_n(n);
 
         // 2. cudaMemcpyAsync to the VRAM ring. We start at vram_head_
         //    and wrap around modulo capacity.

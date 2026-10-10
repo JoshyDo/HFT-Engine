@@ -178,11 +178,18 @@ void WalWriter::consumer_loop() {
     auto last_flush_time = steady_clock::now();
 
     while (running_.load(std::memory_order_acquire)) {
-        const WalEvent* event_ptr = ringbuffer_->try_peek();
-        
-        if (!event_ptr) {
+        // Batch drain (live path): one acquire load of the producer's head_, plain
+        // slot reads, then ONE release store of tail_ for the whole batch. The old
+        // per-event try_peek()+ack published tail_ per event, which stole the
+        // cache line the tick thread polls on every WAL push (cross-core miss per
+        // tick), and also paid a locked RMW (events_written_.fetch_add) per event.
+        const std::size_t avail = ringbuffer_->consumer_available();
+
+        if (avail == 0) {
             _mm_pause(); // Backoff
-            
+
+            // The idle-flush clock is only read when the ring is empty, so the
+            // busy path never pays for steady_clock::now().
             auto now = steady_clock::now();
             if (duration_cast<milliseconds>(now - last_flush_time).count() >= 10) {
                 flush_to_disk();
@@ -191,22 +198,29 @@ void WalWriter::consumer_loop() {
             continue;
         }
 
-        // Check capacity
-        if (write_offset_ + sizeof(WalEvent) > current_file_size_) {
-            expand_file_mapping();
-        }
+        bool critical = false;
+        for (std::size_t i = 0; i < avail; ++i) {
+            const WalEvent* event_ptr = ringbuffer_->peek_at(i);
 
-        // Copy event to WAL
-        std::memcpy(mapped_ptr_ + write_offset_, event_ptr, sizeof(WalEvent));
-        write_offset_ += sizeof(WalEvent);
-        events_written_.fetch_add(1, std::memory_order_relaxed);
+            // Check capacity
+            if (write_offset_ + sizeof(WalEvent) > current_file_size_) {
+                expand_file_mapping();
+            }
 
-        bool critical = (event_ptr->type == EventType::TRADE_EXECUTION || 
+            // Copy event to WAL
+            std::memcpy(mapped_ptr_ + write_offset_, event_ptr, sizeof(WalEvent));
+            write_offset_ += sizeof(WalEvent);
+
+            critical |= (event_ptr->type == EventType::TRADE_EXECUTION ||
                          event_ptr->type == EventType::ORDER_SUBMIT);
+        }
+        events_written_.fetch_add(avail, std::memory_order_relaxed);  // one RMW per batch
 
-        // Ack
-        ringbuffer_->pop_consumer_acked();
+        // Ack the whole batch with a single store.
+        ringbuffer_->pop_consumer_acked_n(avail);
 
+        // A critical event anywhere in the batch forces a flush after the batch
+        // (one flush per batch instead of one syscall per critical event).
         if (critical) {
             flush_to_disk();
             last_flush_time = steady_clock::now();

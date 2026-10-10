@@ -101,20 +101,35 @@ class SPSCRingbuffer {
     // Mask: capacity-1, functions ONLY because Capacity is a power-of-2.
     static constexpr std::size_t kMask = Capacity - 1;
 
-    // Dedicated cache-line buffer (64 bytes) prevents head_ and
-    // tail_ from residing on the same cache line.
-    alignas(64) std::atomic<std::uint64_t> head_{0};  // Producer writes
-    alignas(64) std::atomic<std::uint64_t> tail_{0};  // Consumer writes
-
-    // Slots: we utilize aligned_storage to prevent the compiler from
-    // invoking a default constructor for T (T might not be default-constructible).
-    // We treat the bytes as raw storage.
+    // Layout (perf, live path): every field that is written by ONE side lives
+    // on that side's own 128-byte block. 128 B rather than 64 B because Intel's
+    // L2 "adjacent-line" prefetcher pulls lines in 128 B pairs, so head_/tail_
+    // only 64 B apart still ping-pong between cores (and Apple M-series has
+    // 128 B lines outright).
     //
-    // NO alignas(64) here: if sizeof(T) < 64, this would massively
-    // waste memory. If sizeof(T) >= 64, alignas(64) could be applied,
-    // but that's an optimization - SPSC correctness relies on head_/tail_,
-    // not slot alignment.
-    alignas(alignof(T)) std::byte storage_[Capacity * sizeof(T)];
+    //   producer block : head_ (read by consumer) + cached_tail_ (private)
+    //   consumer block : tail_ (read by producer) + cached_head_ (private)
+    //
+    // cached_tail_/cached_head_ are the classic Rigtorp optimisation: the
+    // producer only re-reads the consumer's tail_ (a cross-core cache miss)
+    // when its stale copy says the ring looks full, and the consumer only
+    // re-reads head_ when its stale copy says the ring looks empty. In the
+    // common case a push/pop therefore touches no line owned by the other core.
+    // A stale cache is always conservative (it under-reports free space /
+    // available items), so correctness is unchanged.
+    static constexpr std::size_t kLine = 128;
+
+    alignas(kLine) std::atomic<std::uint64_t> head_{0};  // Producer writes
+    std::uint64_t cached_tail_{0};                       // Producer-private
+    alignas(kLine) std::atomic<std::uint64_t> tail_{0};  // Consumer writes
+    mutable std::uint64_t cached_head_{0};               // Consumer-private
+
+    // Slots start on their own 128 B block: (a) slot 0 no longer shares a line
+    // with tail_/cached_head_, and (b) with sizeof(T) a divisor of 64 (e.g.
+    // MarketTick = 32 B, WalEvent = 64 B) no slot straddles two cache lines,
+    // which previously happened for half of all slots.
+    // Raw bytes instead of T[] so T needs no default constructor.
+    alignas(kLine) std::byte storage_[Capacity * sizeof(T)];
 
     // ---- Utility Functions ----
     [[nodiscard]] T* slot_ptr(std::uint64_t idx) noexcept {
@@ -138,13 +153,17 @@ public:
     // Returns: true = success, false = buffer full.
     //
     // HOT-PATH: zero allocations, zero syscalls, zero locks.
-    // Worst-case: 1 atomic load (tail) + 1 atomic store (head) + memcpy.
+    // Common case: 1 relaxed load + 1 release store + memcpy; the consumer's
+    // tail_ is only re-read when the cached copy says the ring is full.
     [[nodiscard]] bool try_push(const T& item) noexcept {
         const std::uint64_t head = head_.load(std::memory_order_relaxed);
-        const std::uint64_t tail = tail_.load(std::memory_order_acquire);
-
-        if (head - tail >= Capacity) [[unlikely]] {
-            return false;  // full
+        if (head - cached_tail_ >= Capacity) [[unlikely]] {
+            // Looks full by the stale copy: refresh from the consumer (ACQUIRE
+            // pairs with its tail_.store(release): its slot reads are done).
+            cached_tail_ = tail_.load(std::memory_order_acquire);
+            if (head - cached_tail_ >= Capacity) [[unlikely]] {
+                return false;  // really full
+            }
         }
 
         // Write slot. RELAXED, because visibility is guaranteed by
@@ -158,10 +177,13 @@ public:
 
     [[nodiscard]] bool try_push(T&& item) noexcept {
         const std::uint64_t head = head_.load(std::memory_order_relaxed);
-        const std::uint64_t tail = tail_.load(std::memory_order_acquire);
-
-        if (head - tail >= Capacity) [[unlikely]] {
-            return false;
+        if (head - cached_tail_ >= Capacity) [[unlikely]] {
+            // Looks full by the stale copy: refresh from the consumer (ACQUIRE
+            // pairs with its tail_.store(release): its slot reads are done).
+            cached_tail_ = tail_.load(std::memory_order_acquire);
+            if (head - cached_tail_ >= Capacity) [[unlikely]] {
+                return false;
+            }
         }
 
         std::memcpy(slot_ptr(head), &item, sizeof(T));
@@ -175,10 +197,13 @@ public:
     // Returns: true = success, false = buffer empty.
     [[nodiscard]] bool try_pop(T& out) noexcept {
         const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
-        const std::uint64_t head = head_.load(std::memory_order_acquire);
-
-        if (tail == head) [[unlikely]] {
-            return false;  // empty
+        if (tail == cached_head_) [[unlikely]] {
+            // Looks empty by the stale copy: refresh from the producer (ACQUIRE
+            // pairs with its head_.store(release): slot contents are visible).
+            cached_head_ = head_.load(std::memory_order_acquire);
+            if (tail == cached_head_) [[unlikely]] {
+                return false;  // really empty
+            }
         }
 
         // Read slot. RELAXED, because ACQUIRE above guarantees
@@ -195,20 +220,22 @@ public:
     // remains reserved and blocks the Producer.
     [[nodiscard]] const T* try_peek() const noexcept {
         const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
-        const std::uint64_t head = head_.load(std::memory_order_acquire);
-
-        if (tail == head) [[unlikely]] {
-            return nullptr;
+        if (tail == cached_head_) [[unlikely]] {
+            cached_head_ = head_.load(std::memory_order_acquire);
+            if (tail == cached_head_) [[unlikely]] {
+                return nullptr;
+            }
         }
         return slot_ptr(tail);
     }
 
     [[nodiscard]] T* try_peek() noexcept {
         const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
-        const std::uint64_t head = head_.load(std::memory_order_acquire);
-
-        if (tail == head) [[unlikely]] {
-            return nullptr;
+        if (tail == cached_head_) [[unlikely]] {
+            cached_head_ = head_.load(std::memory_order_acquire);
+            if (tail == cached_head_) [[unlikely]] {
+                return nullptr;
+            }
         }
         return slot_ptr(tail);
     }
@@ -217,6 +244,39 @@ public:
     void pop_consumer_acked() noexcept {
         const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
         tail_.store(tail + 1, std::memory_order_release);
+    }
+
+    // ---- Consumer batch API (live path) ----
+    //
+    // The single-item API above publishes tail_ once per element, so a consumer
+    // draining N items invalidates the line the producer polls N times. The
+    // batch API publishes it once per batch:
+    //
+    //   const size_t n = rb.consumer_available();          // 1 acquire load
+    //   for (i < n) use(*rb.peek_at(i));                   // plain reads
+    //   rb.pop_consumer_acked_n(n);                        // 1 release store
+    //
+    // Consumer thread only. Items stay reserved (the producer cannot overwrite
+    // them) until pop_consumer_acked_n().
+
+    // Number of items currently readable by the consumer (refreshes the cache).
+    [[nodiscard]] std::size_t consumer_available() noexcept {
+        const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
+        if (cached_head_ == tail) {
+            cached_head_ = head_.load(std::memory_order_acquire);
+        }
+        return static_cast<std::size_t>(cached_head_ - tail);
+    }
+
+    // i-th readable item (0 = oldest). Caller guarantees i < consumer_available().
+    [[nodiscard]] const T* peek_at(std::size_t i) const noexcept {
+        return slot_ptr(tail_.load(std::memory_order_relaxed) + i);
+    }
+
+    // Releases n previously peeked items with a single store. n <= consumer_available().
+    void pop_consumer_acked_n(std::size_t n) noexcept {
+        const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
+        tail_.store(tail + n, std::memory_order_release);
     }
 
     // ---- Diagnostics (NOT for Hot-Path) ----

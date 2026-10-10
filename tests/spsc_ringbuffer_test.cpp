@@ -233,4 +233,33 @@ TEST(SPSCRingbuffer, SPSCNoLossNoDuplicates) {
     EXPECT_EQ(sum, expected);
 }
 
+// ---- 7. Batch consumer API + cached indices (1 Producer + 1 Consumer) ----
+
+TEST(SPSCRingbuffer, BatchApiPreservesFifoUnderConcurrency) {
+    SPSCRingbuffer<std::uint64_t, 64> rb;  // small ring: constant wrap + full/empty transitions
+    constexpr std::uint64_t kItems = 2'000'000;
+
+    std::thread producer([&] {
+        for (std::uint64_t i = 0; i < kItems;) {
+            if (rb.try_push(i)) ++i;
+        }
+    });
+
+    std::uint64_t next = 0;
+    bool          ordered = true;
+    while (next < kItems) {
+        const std::size_t n = rb.consumer_available();
+        for (std::size_t i = 0; i < n; ++i) {
+            if (*rb.peek_at(i) != next + i) ordered = false;
+        }
+        rb.pop_consumer_acked_n(n);
+        next += n;
+    }
+    producer.join();
+
+    EXPECT_TRUE(ordered);
+    EXPECT_EQ(next, kItems);
+    EXPECT_TRUE(rb.empty_approx());
+}
+
 }  // namespace

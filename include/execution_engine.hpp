@@ -21,6 +21,25 @@
 
 namespace phase7 {
 
+// -----------------------------------------------------------------------------
+// Live-path redesign (perf):
+//   Before: mutex + condition_variable + 3 UNPINNED worker threads + a caller
+//   busy-wait to "dispatch in parallel" ~80 ns of memcpy work. Only worker 0
+//   ever wrote to the (single) TLS stream, and a re-execution race in the
+//   predicate (`pending_tasks > worker_id`) could dispatch legs repeatedly or
+//   skip them. Each call cost ~5 us p50 with a 50-400 us tail (futex wake-ups,
+//   scheduler placement) before any byte was sent, plus an iostream write
+//   (stdio lock) ahead of the TLS write.
+//
+//   Now: everything runs synchronously on the caller (already the pinned,
+//   spinning main thread). The per-edge payload (symbol + side + qty) is
+//   precomputed ONCE in the constructor, so a leg is: pick pre-built buffer ->
+//   one TLS write. Legs go out back-to-back on the one stream in cycle order
+//   (a single stream cannot be written concurrently without corrupting TLS
+//   record framing anyway, so the threads bought nothing). Logging happens
+//   AFTER all legs are on the wire. TCP_NODELAY is enabled so leg 2/3 are not
+//   held back by Nagle waiting for the ACK of leg 1.
+// -----------------------------------------------------------------------------
 class ExecutionEngine {
 private:
     boost::asio::io_context                                             ioc;
@@ -32,29 +51,20 @@ private:
     std::array<int64_t, 32> cycle_buffer;
     int                     cycle_length = 0;
 
-    // Pre-formatted JSON order template.
-    // Format: {"symbol":"           ","side":"    ","type":"MARKET","quantity":"          "}
-    char order_payload[3][128];  // One buffer per parallel worker
+    // Pre-formatted order per CSR edge, indexed by edge id.
+    // Format: {"symbol":"           ","side":"    ","type":"MARKET","quantity":"          "}\n
+    struct alignas(64) EdgeOrder {
+        char        payload[128];
+        std::size_t len = 0;  // 0 = edge id not resolvable (skipped at dispatch)
+    };
+    std::vector<EdgeOrder> edge_orders;
 
-    // Thread Pool for Parallel Dispatch
-    std::vector<std::thread> workers;
-    std::atomic<bool>        stop_workers{false};
-    std::atomic<int>         active_tasks{0};
-
-    // Synchronization
-    std::mutex              mtx;
-    std::condition_variable cv;
-    int                     pending_tasks = 0;
-
-    // Cycle Data for Workers
-    int64_t edges_to_dispatch[3];  // Max 3 hops in parallel
-
-    // Reference to graph topology to resolve edge IDs to nodes/symbols
+    // Reference to graph topology (only used at construction to build edge_orders)
     const CSRGraph& graph;
 
     void connect(const std::string& host, const std::string& port);
+    void build_edge_orders();
     void format_and_dispatch();
-    void worker_thread(int worker_id);
 
 public:
     ExecutionEngine(const CSRGraph& g, const std::string& host, const std::string& port);

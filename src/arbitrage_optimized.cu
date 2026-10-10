@@ -557,21 +557,29 @@ __global__ void arbitrage_relax_and_flag_kernel_micro_csc(ArbitrageOpportunity* 
 // =============================================================================
 constexpr int MICRO_V_MAX = 1024;
 
+// -----------------------------------------------------------------------------
+// LIVE-PATH variant (hot): memset + one kernel launch, nothing else.
+//
+// The previous implementation (kept below as ..._timed) created and destroyed two
+// cudaEvents, recorded them around the kernel, ran cudaStreamSynchronize and
+// printed to std::cout on EVERY call: ~10 driver calls (~2-5 us each) plus an
+// iostream write, i.e. an estimated 25-60 us of CPU-side overhead per BF cycle,
+// all of it in front of the order dispatch.
+//
+// Neither the sync nor the events are needed here: the caller reads the result
+// back with cudaMemcpy(D2H) on the same (default) stream, which already waits
+// for this kernel. Callers that want hardware timing record their own events
+// around this call (see the phase7-live loop) or use the _timed variant.
+// -----------------------------------------------------------------------------
 void launch_arbitrage_detection_micro(const DeviceGraph& dg, ArbitrageOpportunity* d_opp) {
     // 1. Asynchronous struct reset
     CUDA_OR_DIE(cudaMemsetAsync(d_opp, 0, sizeof(ArbitrageOpportunity), 0));
 
-    // Hardware-Timer Setup
-    cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
-
     // Smem_size: s_dist (float) + s_predecessor (int) + s_pred_edge (int64_t)
-    int smem_size = dg.num_vertices * sizeof(float) + dg.num_vertices * sizeof(int) + dg.num_vertices * sizeof(int64_t);
+    const int smem_size =
+        dg.num_vertices * sizeof(float) + dg.num_vertices * sizeof(int) + dg.num_vertices * sizeof(int64_t);
 
-    // 2. Kernel Launch (Isolated telemetry)
-    cudaEventRecord(start, 0);
-
+    // 2. Kernel launch (asynchronous, default stream)
     arbitrage_relax_and_flag_kernel_micro_csc<<<1, dg.num_vertices, smem_size, 0>>>(d_opp,
                                                                                     dg.d_dist,
                                                                                     dg.d_csc_col_offsets,
@@ -579,7 +587,18 @@ void launch_arbitrage_detection_micro(const DeviceGraph& dg, ArbitrageOpportunit
                                                                                     dg.d_csc_edge_weights,
                                                                                     dg.d_csc_orig_idx,
                                                                                     dg.num_vertices);
+    CUDA_OR_DIE(cudaGetLastError());  // launch-config errors only; no device sync
+}
 
+// Original diagnostic variant: events + stream sync + stdout timing. Used by the
+// one-shot e2e demo where a printed kernel time is the point, NOT by the live loop.
+void launch_arbitrage_detection_micro_timed(const DeviceGraph& dg, ArbitrageOpportunity* d_opp) {
+    cudaEvent_t start, stop;
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+
+    cudaEventRecord(start, 0);
+    launch_arbitrage_detection_micro(dg, d_opp);
     cudaEventRecord(stop, 0);
 
     // Await stream completion

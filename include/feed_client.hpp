@@ -13,9 +13,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +26,16 @@
 #include "wal/wal_writer.hpp"
 
 namespace phase7 {
+
+// Transparent hash so the symbol LUT can be probed with the parser's
+// string_view directly. The old `const std::string key(symbol_view)` built a
+// temporary std::string (and hashed it a second time) on every tick.
+struct SymbolHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    std::size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    std::size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
 
 template <typename Derived, typename ParserPolicy>
 class TransportBase {
@@ -37,7 +49,7 @@ public:
         std::uint32_t max_reconnect_attempts = 0;
         std::chrono::milliseconds reconnect_delay{1000};
         std::uint32_t node_id_override = UINT32_MAX;
-        std::unordered_map<std::string, std::uint32_t> symbol_to_node_id;
+        std::unordered_map<std::string, std::uint32_t, SymbolHash, std::equal_to<>> symbol_to_node_id;
         int io_core_id = -1;
     };
 
@@ -117,8 +129,7 @@ protected:
             if (cfg_.node_id_override != UINT32_MAX) {
                 tick.node_id = cfg_.node_id_override;
             } else if (!cfg_.symbol_to_node_id.empty()) {
-                const std::string key(symbol_view);
-                const auto it = cfg_.symbol_to_node_id.find(key);
+                const auto it = cfg_.symbol_to_node_id.find(symbol_view);  // heterogeneous: no std::string temp
                 if (it == cfg_.symbol_to_node_id.end()) {
                     unknown_symbol_drops_.fetch_add(1, std::memory_order_relaxed);
                     goto skip_push;
@@ -134,8 +145,19 @@ protected:
 
             if (wal_ringbuffer_) {
                 wal::WalEvent we{};
-                we.timestamp_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::system_clock::now().time_since_epoch()).count());
+                // Reuse the clock read taken at the top of on_message() instead
+                // of a second system_clock::now() per tick (~20-25 ns on a TSC
+                // clocksource, much more on VMs without one). On libstdc++
+                // high_resolution_clock IS system_clock, so t0 is a valid
+                // wall-clock stamp (it is taken before parsing, i.e. the arrival
+                // time of the message, which is what the WAL wants anyway).
+                if constexpr (std::is_same_v<std::chrono::high_resolution_clock, std::chrono::system_clock>) {
+                    we.timestamp_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
+                } else {
+                    we.timestamp_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch()).count());
+                }
                 we.node_id = tick.node_id;
                 we.type = wal::EventType::MARKET_TICK_BID; // or ask depending on parser, assuming bid for now
                 we.flags = 0;
