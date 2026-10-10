@@ -1,16 +1,16 @@
 // live_arbitrage_test.cpp - Unit Tests for tick_to_edge_update_kernel
 //
 // Tick -> CSR edge_weight Update pipeline dispatch.
-// Schema A: node_id = Edge-Index. -log(bid) wird direkt geschrieben.
+// Schema A: node_id = edge index. -log(bid) is written directly.
 //
-// Wir testen vier Faelle:
-//   1. BasicUpdate: 10 Ticks mit bid=2.0 → alle 10 weights ≈ -0.693
-//   2. ZeroBidSkipped: bid=0.0 → weight bleibt unveraendert (init = 42.0)
-//   3. NegativeBidSkipped: bid=-1.0 → weight bleibt unveraendert
+// Four cases are tested:
+//   1. BasicUpdate: 10 ticks with bid=2.0 -> all 10 weights ≈ -0.693
+//   2. ZeroBidSkipped: bid=0.0 → weight stays unchanged (init = 42.0)
+//   3. NegativeBidSkipped: bid=-1.0 → weight stays unchanged
 //   4. OutOfRangeNodeIdSkipped: node_id >= num_edges → skip
 //
-// Erwarteter Wert: -log(2.0) ≈ -0.6931471805599453
-// Wir verwenden EXPECT_NEAR mit tolerance = 1e-9.
+// Expected value: -log(2.0) ≈ -0.6931471805599453
+// EXPECT_NEAR is used with tolerance = 1e-9.
 // =============================================================================
 
 #include "live_arbitrage.hpp"

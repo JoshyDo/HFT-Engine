@@ -9,7 +9,7 @@ namespace phase7 {
 //   Live-Tick (node_id, bid) ──┐
 //                              ▼
 //              ┌────────────────────────────┐
-//              │  tick_to_edge_update_kernel│  O(1) pro Tick
+//              │  tick_to_edge_update_kernel│  O(1) per tick
 //              │  d_edge_weights[node_id]   │    = -ln(bid)
 //              │    = -log(tick.bid)        │
 //              └────────────────────────────┘
@@ -19,7 +19,7 @@ namespace phase7 {
 //              │  bellman_ford_relax_v2     │  legacy
 //              │  (nutzt d_edge_weights)    │    O(V*E) per Iter
 //              └────────────────────────────┘
-//                              │  d_dist[] = kürzeste Pfade
+//                              │  d_dist[] = shortest paths
 //                              ▼
 //              ┌────────────────────────────┐
 //              │  arbitrage_detection_v2    │  legacy

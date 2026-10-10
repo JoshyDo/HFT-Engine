@@ -320,7 +320,7 @@ public:
     //                 up to cfg_.batch_size.
     // Returns: Number of flushed ticks (0 if SPSC is empty).
     std::size_t flush_now(std::size_t min_to_collect, std::size_t max_to_collect) {
-        (void)min_to_collect;  // siehe Drain-Kommentar unten
+        (void)min_to_collect;  // see the drain comment below
         if (h_staging_ == nullptr || d_ring_ == nullptr) return 0;
         if (max_to_collect == 0) max_to_collect = cfg_.batch_size;
         if (max_to_collect > cfg_.batch_size) max_to_collect = cfg_.batch_size;

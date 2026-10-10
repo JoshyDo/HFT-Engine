@@ -13,7 +13,7 @@ class RdtscTimer {
 public:
     inline void start() {
 #if defined(__x86_64__) || defined(_M_X64)
-        _mm_lfence(); // Verhindert, dass spätere Befehle vorgezogen werden
+        _mm_lfence(); // Prevents later instructions from being hoisted above the timestamp
         start_ts = __rdtsc();
 #else
         start_ts = std::chrono::high_resolution_clock::now().time_since_epoch().count();
@@ -23,7 +23,7 @@ public:
     inline void stop() {
 #if defined(__x86_64__) || defined(_M_X64)
         unsigned int aux;
-        stop_ts = __rdtscp(&aux); // Wartet auf Abschluss aller vorherigen Befehle
+        stop_ts = __rdtscp(&aux); // Waits for all previous instructions to complete
         _mm_lfence();
 #else
         stop_ts = std::chrono::high_resolution_clock::now().time_since_epoch().count();

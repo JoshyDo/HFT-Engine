@@ -668,7 +668,7 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "[Phase7-Live] Duration=" << duration_s << "s, BF-Interval=" << bf_interval_ms
-                  << "ms, arb=" << (use_persistent ? "persistent-HW" : "v2-opt") << ", Symbole=[";
+                  << "ms, arb=" << (use_persistent ? "persistent-HW" : "v2-opt") << ", symbols=[";
         for (size_t i = 0; i < symbols.size(); ++i) {
             std::cout << symbols[i] << (i + 1 < symbols.size() ? "," : "");
         }
@@ -849,7 +849,7 @@ int main(int argc, char** argv) {
         vram_cfg.coalesce_timeout = std::chrono::microseconds(0);
         phase7::VRAMUpdater vram_updater(ringbuffer, vram_cfg);
         vram_updater.run();
-        std::cout << "[Phase7-Live] VRAMUpdater gestartet (pinned core=4, "
+        std::cout << "[Phase7-Live] VRAMUpdater started (pinned core=4, "
                      "hiw=128, timeout=0)\n";
 
         // : Pinning the main scheduler to Core 1 (sibling of
@@ -894,7 +894,7 @@ int main(int argc, char** argv) {
         double total_arb_ms    = 0.0;
         bool   update_started_ = false;  // Reinitialized per BF-cycle
 
-        std::cout << "[Phase7-Live] Pipeline laeuft " << duration_s << "s...\n";
+        std::cout << "[Phase7-Live] Pipeline running " << duration_s << "s...\n";
 
         while (clock::now() < t_end) {
             // Continuous polling — Binance transmits ~1 tick/s, necessitating

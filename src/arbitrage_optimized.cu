@@ -264,7 +264,7 @@ std::vector<int64_t> launch_arbitrage_detection_optimized(DeviceGraph& dg, int s
     const int num_threads = (V + ARB_VPT - 1) / ARB_VPT;
     const int num_blocks  = (num_threads + ARB_TPB - 1) / ARB_TPB;
 
-    // Per-Block modified counter: 1 Slot pro Block.
+    // Per-Block modified counter: 1 slot per block.
     CUDA_OR_DIE(cudaMalloc(&d_local_modified, num_blocks * sizeof(int)));
     CUDA_OR_DIE(cudaMemset(d_flags, 0, dg.num_edges * sizeof(int)));
 

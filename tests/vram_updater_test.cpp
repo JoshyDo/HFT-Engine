@@ -3,15 +3,15 @@
 // =============================================================================
 //
 // Validation matrix:
-//   1. step_once() liest genau 1 Batch (256) bei vollem SPSC
-//   2. step_once() liest < batch_size wenn SPSC nicht voll
+//   1. step_once() reads exactly 1 batch (256) when the SPSC is full
+//   2. step_once() reads < batch_size when the SPSC is not full
 //   3. Ring-buffer wrap-around (head > capacity, modulo arithmetic)
-//   4. cudaMemGetInfo zeigt korrekte VRAM-Allokation
-//   5. End-to-End: SPSC fuellen, run_for(1s), Counter pruefen
+//   4. cudaMemGetInfo reports the correct VRAM allocation
+//   5. End-to-End: fill the SPSC, run_for(1s), check counters
 //
 // Excluded bounds:
-//   - VRAM-Ring explicit synchronization with GPU dispatches
-//   - Latency-Messungen (gehoert in micro-benchmarks)
+//   - VRAM ring explicit synchronization with GPU dispatches
+//   - Latency measurements (belong in micro-benchmarks)
 // =============================================================================
 
 // Compiler diagnostic: gtest-port.h requires ctype declarations without
@@ -49,7 +49,7 @@ GPUMemInfo get_gpu_mem() {
 TEST(VRAMUpdater, BasicRoundTrip) {
     auto rb = std::make_shared<SPSCRingbuffer<MarketTick, 65536>>();
 
-    // 100 Ticks in SPSC fuellen.
+    // Fill the SPSC with 100 ticks.
     for (int i = 0; i < 100; ++i) {
         MarketTick t{};
         t.node_id = static_cast<std::uint32_t>(i);
@@ -74,7 +74,7 @@ TEST(VRAMUpdater, EmptySPCReturnsZero) {
 }
 
 TEST(VRAMUpdater, BatchBoundary) {
-    // 1024 Ticks pushen, dann step_once sollte batch_size=256 lesen.
+    // Push 1024 ticks, then step_once should read batch_size=256.
     auto rb = std::make_shared<SPSCRingbuffer<MarketTick, 65536>>();
     phase7::VRAMRingConfig cfg;
     cfg.batch_size = 256;
@@ -128,7 +128,7 @@ TEST(VRAMUpdater, VRAMAllocated) {
     const std::size_t leaked = before.free_bytes - after.free_bytes;
     std::printf("[VRAM] leaked after dtor = %zu bytes\n", leaked);
     EXPECT_LT(leaked, 1u * 1024u * 1024u)
-        << "VRAM-Leak nach Destruktor: " << leaked << " bytes";
+        << "VRAM leak after destructor: " << leaked << " bytes";
 }
 
 TEST(VRAMUpdater, HeadWrapsAround) {
@@ -141,7 +141,7 @@ TEST(VRAMUpdater, HeadWrapsAround) {
     phase7::VRAMUpdater updater(rb, cfg);
 
     // 12 sequential ingestions + step_once. Head pointer migrates 0 -> 12,
-    // VRAM-Ring wraps nach 4.
+    // VRAM ring wraps after 4.
     for (int i = 0; i < 12; ++i) {
         MarketTick t{};
         t.node_id = static_cast<std::uint32_t>(i);
@@ -153,13 +153,13 @@ TEST(VRAMUpdater, HeadWrapsAround) {
     EXPECT_EQ(updater.ticks_pushed_to_vram(), 12u);
     EXPECT_EQ(updater.device_ring_head(), 12u);
     // 12 % 4 = 0 -> cyclic pointer returns to 0, validating
-    // head-Tracker zaehlt linear (12), nicht modulo capacity.
+    // the head tracker counts linearly (12), not modulo capacity.
 }
 
 TEST(VRAMUpdater, RunForConsumesTicks) {
     auto rb = std::make_shared<SPSCRingbuffer<MarketTick, 65536>>();
 
-    // 10.000 Ticks im Voraus fuellen.
+    // Pre-fill 10,000 ticks.
     for (int i = 0; i < 10'000; ++i) {
         MarketTick t{};
         t.node_id = static_cast<std::uint32_t>(i);

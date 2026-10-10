@@ -3,10 +3,10 @@
 // =============================================================================
 //
 // HEAP-COUNTER-TEST:
-//   main_test.cpp definiert global::operator new/delete und schreibt in
-//   global_allocation_count() (exposed in tests/main_test.cpp). Wir
-//   nutzen test_alloc_snapshot() von dort, um den Parser-Hot-Path auf
-//   Allokationen zu pruefen.
+//   main_test.cpp defines global operator new/delete and writes into
+//   global_allocation_count() (exposed in tests/main_test.cpp). We
+//   use test_alloc_snapshot() from there to check the parser hot path
+//   for allocations.
 // =============================================================================
 
 #include "stream_parser.hpp"
@@ -178,7 +178,7 @@ TEST(StreamParser, SingleStreamStillWorks) {
 }
 
 TEST(StreamParser, CombinedStreamNoAtSuffix) {
-    // Edge case: stream = "ethusdt" ohne @-Suffix.
+    // Edge case: stream = "ethusdt" without @ suffix.
     constexpr std::string_view kNoSuffix = R"({"stream":"ethusdt","data":{"s":"ETHUSDT","b":"1.0","a":"1.1"}})";
     simdjson::ondemand::parser parser;
     PaddedBuffer buf(kNoSuffix);

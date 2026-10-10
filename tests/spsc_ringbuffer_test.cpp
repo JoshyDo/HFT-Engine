@@ -1,7 +1,7 @@
 // =============================================================================
 // spsc_ringbuffer_test.cpp - Lock-Free SPSC Ringbuffer Validation
 // =============================================================================
-// Verwendet GoogleTest (bereits in CMake via GTest::gtest_main).
+// Uses GoogleTest (linked in CMake via GTest::gtest_main).
 //
 // Validation matrix:
 //   1. Single-Threaded Basics (push/pop, voll/leer)
@@ -79,7 +79,7 @@ TEST(SPSCRingbuffer, PushUntilFull) {
 // ---- 2. Wrap-Around Execution ----
 
 TEST(SPSCRingbuffer, WrapAroundPreservesOrder) {
-    // Wir testen mit capacity 8. Push mehr als capacity OHNE zwischendurch
+    // We test with capacity 8. Push more than capacity WITHOUT popping in between
     // pop sequence on underflow is invalid. Interleaving push/pop ensures head_ - tail_
     // remains < capacity, while absolute head_/tail_ pointers scale beyond bounds.
     // Simulates prolonged cyclic lifetime.
@@ -119,9 +119,9 @@ TEST(SPSCRingbuffer, PeekDoesNotConsume) {
     const int* p = rb.try_peek();
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 7);
-    EXPECT_EQ(rb.size_approx(), 2u);  // nicht konsumiert
+    EXPECT_EQ(rb.size_approx(), 2u);  // not consumed
 
-    // Nochmal peek: muss immer noch 7 sein
+    // Peek again: must still be 7
     p = rb.try_peek();
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(*p, 7);
@@ -143,9 +143,9 @@ TEST(SPSCRingbuffer, SPSCThroughput) {
     // Single-Threaded Variante: Producer + Consumer im selben Thread.
     // Measures deterministic push/pop latencies isolating OS-scheduler interference.
     //
-    // WICHTIG: SPSCRingbuffer<MarketTick, 65536> waere 2 MB. Das passt
-    // noch in main()-Stack, aber wir nutzen hier bewusst eine kleinere
-    // Bounded capacity circumventing excessive stack allocations.
+    // IMPORTANT: SPSCRingbuffer<MarketTick, 65536> would be 2 MB. That would
+    // still fit on the main() stack, but we deliberately use a smaller
+    // bounded capacity to avoid excessive stack allocations.
     constexpr std::size_t kTestCapacity = 1024;  // 2^10
     constexpr std::uint64_t kItems = 10'000;
     constexpr std::size_t kBatch = 64;
@@ -190,13 +190,13 @@ TEST(SPSCRingbuffer, SPSCNoLossNoDuplicates) {
     // Sanity bounds: Post N-pushes / N-pops the underlying queue yields empty,
     // validating aggregate transactional equivalence.
     //
-    // WICHTIG: 65536 * sizeof(int) = 256 KB, plus overhead - passt noch
-    // in main-Stack. Bei MarketTick waeren es 2 MB, was wir vermeiden.
-    // Im Produktivcode: Buffer auf dem HEAP ablegen (siehe Production-Code).
+    // IMPORTANT: 65536 * sizeof(int) = 256 KB, plus overhead - still fits
+    // on the main stack. With MarketTick it would be 2 MB, which we avoid.
+    // In production code: allocate the buffer on the HEAP (see production code).
     constexpr int kItems = 100'000;
     constexpr std::size_t kBufSize = 65536;  // 2^16
 
-    // Heap-Allokation: schuetzt vor Stack-Overflow in den Worker-Threads
+    // Heap allocation: protects against stack overflow in the worker threads
     // (Windows Default: 1 MB Thread-Stack).
     auto rb_ptr = std::make_unique<SPSCRingbuffer<int, kBufSize>>();
     auto& rb = *rb_ptr;
