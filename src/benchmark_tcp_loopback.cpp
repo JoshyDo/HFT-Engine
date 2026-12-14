@@ -90,7 +90,9 @@ void setup_io_uring(struct io_uring* ring, int sq_core) {
     const int ret = io_uring_queue_init_params(128, ring, &params);
     if (ret < 0) {
         std::cerr << "io_uring_queue_init_params failed: " << std::strerror(-ret)
-                  << " (SQPOLL needs root or kernel >= 5.11)\n";
+                  << (ret == -EINVAL ? " (is SQ core " + std::to_string(sq_core) + " an existing CPU? --engine-sq-core / --exchange-sq-core)"
+                                     : " (SQPOLL needs root or kernel >= 5.11, and enough memlock)")
+                  << "\n";
         std::exit(1);
     }
 }

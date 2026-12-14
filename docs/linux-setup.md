@@ -49,7 +49,9 @@ of its own; give it a core that is not used by the engine, the exchange or the S
 
 The TCP loopback benchmark uses `IORING_SETUP_SQPOLL`. That needs root, or Linux >= 5.11
 for unprivileged SQPOLL, and a sufficient `ulimit -l` (memlock). If `io_uring_queue_init_params`
-fails with EPERM/ENOMEM, run with `sudo` or raise the limit.
+fails with EPERM/ENOMEM, run with `sudo` or raise the limit. EINVAL usually means one of the
+`--engine-sq-core` / `--exchange-sq-core` CPUs does not exist on this machine (the default cores 4,2,5,3
+assume at least 6 CPUs; pass `--loopback-cores` for a smaller box).
 
 ## 5. Run
 
