@@ -22,12 +22,4 @@ struct BinanceJsonParser {
     }
 };
 
-// Stub for Protocol Buffers parser
-struct ProtobufParserStub {
-    int parse([[maybe_unused]] std::string_view raw, [[maybe_unused]] MarketTick& out, [[maybe_unused]] std::string_view& symbol_out) {
-        // Implement Protobuf decoding here (e.g., using nanopb for zero-alloc)
-        return -1; // Not implemented
-    }
-};
-
 } // namespace phase7

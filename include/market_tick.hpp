@@ -1,7 +1,7 @@
 // =============================================================================
 // market_tick.hpp - POD tick circulating through the SPSC ring buffer.
 // =============================================================================
-// Trivially copyable is MANDATORY for try_push(T&&) using memcpy. Non-trivial
+// Trivially copyable is MANDATORY for try_push() using memcpy. Non-trivial
 // types (e.g., std::string) would trigger allocations on the hot-path,
 // violating our latency constraints.
 //

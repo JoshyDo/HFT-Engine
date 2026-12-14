@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <random>
 
-#include "graph.hpp"
+#include "arena.hpp"
 
 class DataGenerator {
 public:

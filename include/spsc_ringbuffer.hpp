@@ -175,22 +175,6 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool try_push(T&& item) noexcept {
-        const std::uint64_t head = head_.load(std::memory_order_relaxed);
-        if (head - cached_tail_ >= Capacity) [[unlikely]] {
-            // Looks full by the stale copy: refresh from the consumer (ACQUIRE
-            // pairs with its tail_.store(release): its slot reads are done).
-            cached_tail_ = tail_.load(std::memory_order_acquire);
-            if (head - cached_tail_ >= Capacity) [[unlikely]] {
-                return false;
-            }
-        }
-
-        std::memcpy(slot_ptr(head), &item, sizeof(T));
-        head_.store(head + 1, std::memory_order_release);
-        return true;
-    }
-
     // ---- Consumer API ----
 
     // Attempts to read an item and write it to 'out'.
