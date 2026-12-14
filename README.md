@@ -16,6 +16,7 @@ bypass and no strategy. The benchmarks measure software cost on one machine, not
 | `include/sbe_parser.hpp` | Zero-copy decode of a mock SBE tick | core |
 | `include/hft_timing.hpp` | Serialised TSC timestamps, calibration, overhead, percentile statistics | core |
 | `src/bench_core.cpp` | Decode -> book -> order and ring benchmarks | core |
+| `src/benchmark_parsers.cpp` | Direct vs. virtual call of the SBE decoder (10M calls each, serialised timestamps) | core |
 | `src/benchmark_tcp_loopback.cpp` | `AF_INET` loopback ping-pong over `io_uring` SQPOLL | core, Linux only |
 | everything else (`src/*.cu`, `include/dsl*`, WebSocket/UDP transports, WAL, TLS execution engine, `src/main.cpp`) | GPU Bellman-Ford arbitrage demo, DSL, live feed experiments | experimental, `-DHFT_BUILD_EXPERIMENTAL=ON` |
 
@@ -27,6 +28,10 @@ cmake --build build -j
 ctest --test-dir build         # ring buffer, order book (vs. a naive reference), timing
 ```
 
+The experimental build (`-DHFT_BUILD_EXPERIMENTAL=ON`, needs Boost, OpenSSL and simdjson; CUDA is
+optional) also builds `experimental_tests` (DSL, SPFA, stream parser, WAL). Without a CUDA compiler
+the GPU sources and their tests are skipped, so they are not exercised by CI or by a plain build.
+
 Options: `-DHFT_MARCH_NATIVE=OFF` (portable binary), `-DHFT_SANITIZER=thread|address,undefined`,
 `-DHFT_BUILD_EXPERIMENTAL=ON` (needs Boost, OpenSSL, optionally CUDA).
 
@@ -37,7 +42,7 @@ Real numbers need x86-64 Linux, isolated cores and a fixed frequency; see
 
 ```bash
 scripts/sysinfo.sh                                   # read-only: lists what is misconfigured
-scripts/run_benchmarks.sh --cores 2,3 --loopback-cores 4,2,5,3
+scripts/run_benchmarks.sh --cores 2,3 --loopback-cores 4,2,5,3   # all cores must exist on the machine
 ```
 
 Each run writes `results/<time>-<host>/` with the system description, git revision, raw
@@ -51,6 +56,9 @@ per-message latencies and JSON summaries.
   cross-checks the instrument.
 - **`bench_core --mode ring`**: paced one-way latency between two pinned threads, and flat-out
   throughput for single-item vs. batch consumption.
+- **`benchmark_parsers`**: per-call cost of `SbeParser::parse` called directly vs. through a base
+  pointer on a random mix of two parser types (a branch-predictor stress, not a statement about
+  virtual calls in general).
 - **`benchmark_tcp_loopback`**: decode + book + order, and the time to hand a small order to the
   kernel (submit -> send CQE) over loopback.
 
