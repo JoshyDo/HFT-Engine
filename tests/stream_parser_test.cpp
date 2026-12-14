@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-// Aus main_test.cpp (exposed).
+// Defined in main_test.cpp.
 uint64_t test_alloc_snapshot();
 
 namespace {
@@ -192,3 +192,17 @@ TEST(StreamParser, CombinedStreamNoAtSuffix) {
 }
 
 }  // namespace
+
+// from_chars stops at the first character it cannot parse and still reports success, so
+// "42500.10abc" used to be accepted as 42500.10. A price field must be consumed entirely.
+TEST(StreamParser, PriceWithTrailingGarbageIsRejected) {
+    simdjson::ondemand::parser parser;
+    for (const char* json : {R"({"s":"BTCUSDT","b":"42500.10abc","a":"42500.50"})",
+                             R"({"s":"BTCUSDT","b":"42500.10","a":"42500.50 "})",
+                             R"({"s":"BTCUSDT","b":"","a":"42500.50"})"}) {
+        PaddedBuffer buf(json);
+        MarketTick   tick{};
+        auto err = phase7::parse_binance_ticker(std::string_view(buf.ptr(), buf.size()), tick, parser);
+        EXPECT_NE(err, simdjson::SUCCESS) << json;
+    }
+}
