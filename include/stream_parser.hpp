@@ -121,14 +121,14 @@ namespace phase7 {
     err = active_root["b"].get_string().get(bid_str);
     if (err) return err;
     auto bid_p = std::from_chars(bid_str.data(), bid_str.data() + bid_str.size(), out.bid);
-    if (bid_p.ec != std::errc{}) return simdjson::INCORRECT_TYPE;
+    if (bid_p.ec != std::errc{} || bid_p.ptr != bid_str.data() + bid_str.size()) return simdjson::INCORRECT_TYPE;
 
     // ask extraction
     std::string_view ask_str;
     err = active_root["a"].get_string().get(ask_str);
     if (err) return err;
     auto ask_p = std::from_chars(ask_str.data(), ask_str.data() + ask_str.size(), out.ask);
-    if (ask_p.ec != std::errc{}) return simdjson::INCORRECT_TYPE;
+    if (ask_p.ec != std::errc{} || ask_p.ptr != ask_str.data() + ask_str.size()) return simdjson::INCORRECT_TYPE;
 
     // weight: Default 1.0. The Binance ticker provides no direct 'weight'.
     // We derive the score from spread proximity: weight = 1.0 / (ask - bid).
