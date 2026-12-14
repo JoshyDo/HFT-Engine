@@ -28,14 +28,21 @@ public:
     }
 
     uint32_t addEdge(uint32_t from_node_index, uint32_t to_node_id, double bid, double ask) {
+        if (from_node_index >= active_nodes) {
+            throw std::out_of_range("addEdge: unknown source node");
+        }
         if (active_edges >= edges.size()) {
             throw std::runtime_error("Max edges exceeded");
         }
-        if (nodes[from_node_index].edgeCount == 0) {
-            nodes[from_node_index].startEdgeIndex = active_edges;
+        NodeDOD& from = nodes[from_node_index];
+        if (from.edgeCount == 0) {
+            from.startEdgeIndex = active_edges;
+        } else if (from.startEdgeIndex + from.edgeCount != active_edges) {
+            // A node's edges are one contiguous range; another node got edges in between.
+            throw std::logic_error("addEdge: edges of a node must be added contiguously");
         }
         edges[active_edges] = {bid, ask, -std::log(ask), to_node_id};
-        nodes[from_node_index].edgeCount++;
+        from.edgeCount++;
         return active_edges++;
     }
 
