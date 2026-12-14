@@ -7,7 +7,6 @@
 
 #include "algorithm.hpp"
 #include "generator.hpp"
-#include "graph.hpp"
 
 // Global allocation counters exported for heap-allocation invariants tracking.
 // Internal linkage stripped - function defined to intercept syscalls globally.

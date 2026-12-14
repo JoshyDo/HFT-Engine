@@ -16,7 +16,7 @@
 //   by Beast in Step 4). ZERO malloc/free invocations per tick.
 //
 // VERTEX MAPPING:
-//   Symbol (e.g., "BTCUSDT") -> node_id via 64-bit FNV-1a. Hash collisions
+//   Symbol (e.g., "BTCUSDT") -> node_id via 32-bit FNV-1a. Hash collisions
 //   are acceptable (in a 100k-vertex domain, the collision probability
 //   with 20-50 active symbols approaches zero).
 // =============================================================================
@@ -34,7 +34,7 @@
 
 namespace phase7 {
 
-// FNV-1a 64-Bit Hash: computationally cheap, deterministic, zero-alloc.
+// FNV-1a 32-bit hash: computationally cheap, deterministic, zero-alloc.
 // Maps symbol strings (typically 6-12 ASCII bytes) directly to a uint32_t node_id.
 [[nodiscard]] inline std::uint32_t fnv1a_32(std::string_view s) noexcept {
     std::uint32_t hash = 2166136261u;
