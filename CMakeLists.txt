@@ -176,6 +176,7 @@ if(HFT_BUILD_EXPERIMENTAL)
             tests/dsl_vm_test.cpp
             tests/algorithm_test.cpp
             tests/stream_parser_test.cpp
+            tests/wal_test.cpp
         )
         if(CMAKE_CUDA_COMPILER)
             list(APPEND EXPERIMENTAL_TEST_SOURCES

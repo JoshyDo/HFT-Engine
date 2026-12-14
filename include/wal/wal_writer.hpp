@@ -18,7 +18,12 @@ class WalWriter {
 public:
     using RingBuffer = ::SPSCRingbuffer<WalEvent, 1048576>;
 
-    WalWriter(std::string filepath, std::shared_ptr<RingBuffer> ringbuffer);
+    // The file grows in chunks of `chunk_size` bytes (preallocated); it is cut back to the
+    // written length by stop(). Tests use a small chunk.
+    static constexpr std::size_t kDefaultChunkSize = 1024 * 1024 * 1024;
+
+    WalWriter(std::string filepath, std::shared_ptr<RingBuffer> ringbuffer,
+              std::size_t chunk_size = kDefaultChunkSize);
     ~WalWriter();
 
     // Prevent copies
@@ -28,7 +33,8 @@ public:
     // Starts the background thread pinned to the specified core
     void start(int core_id = -1);
 
-    // Signals the thread to flush and stop
+    // Stops the thread after it has written every queued event, flushes, and truncates the file
+    // to the written length. The producer must have stopped pushing before this is called.
     void stop();
 
     // Diagnostics
@@ -37,6 +43,7 @@ public:
 
 private:
     void consumer_loop();
+    std::size_t drain_batch();  // copies everything currently queued to the file, returns the count
     void expand_file_mapping();
     void flush_to_disk();
     void prefault_memory(void* ptr, std::size_t size);
@@ -56,8 +63,7 @@ private:
     
     std::atomic<std::uint64_t> events_written_{0};
     
-    // 1 GB chunks for fallocate
-    static constexpr std::size_t kChunkSize = 1024 * 1024 * 1024; 
+    std::size_t chunk_size_;
 };
 
 } // namespace phase7::wal

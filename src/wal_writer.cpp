@@ -25,14 +25,20 @@ static inline void _mm_pause() {
 
 namespace phase7::wal {
 
-WalWriter::WalWriter(std::string filepath, std::shared_ptr<RingBuffer> ringbuffer)
-    : filepath_(std::move(filepath)), ringbuffer_(std::move(ringbuffer)) {
-    
+WalWriter::WalWriter(std::string filepath, std::shared_ptr<RingBuffer> ringbuffer, std::size_t chunk_size)
+    : filepath_(std::move(filepath)), ringbuffer_(std::move(ringbuffer)), chunk_size_(chunk_size) {
+
     fd_ = ::open(filepath_.c_str(), O_RDWR | O_CREAT, 0644);
     if (fd_ < 0) {
         throw std::system_error(errno, std::generic_category(), "Failed to open WAL file");
     }
-    
+    // A throwing constructor does not run the destructor: close the descriptor ourselves.
+    struct FdGuard {
+        int& fd;
+        bool armed = true;
+        ~FdGuard() { if (armed && fd >= 0) { ::close(fd); fd = -1; } }
+    } guard{fd_};
+
     // Get current size
     struct stat st;
     if (::fstat(fd_, &st) < 0) {
@@ -50,6 +56,7 @@ WalWriter::WalWriter(std::string filepath, std::shared_ptr<RingBuffer> ringbuffe
             throw std::system_error(errno, std::generic_category(), "Failed to mmap existing WAL file");
         }
     }
+    guard.armed = false;
 }
 
 WalWriter::~WalWriter() {
@@ -85,17 +92,28 @@ void WalWriter::stop() {
         io_thread_.join();
     }
     flush_to_disk();
+
+    // The file was preallocated in chunks: cut the zero padding off so that it ends right after
+    // the last event (a reader can find the end, and a reopened writer appends there).
+    if (mapped_ptr_) {
+        ::munmap(mapped_ptr_, current_file_size_);
+        mapped_ptr_ = nullptr;
+    }
+    if (::ftruncate(fd_, static_cast<off_t>(write_offset_)) == 0) {
+        current_file_size_ = write_offset_;
+    }
+    last_sync_offset_ = write_offset_;
 }
 
 void WalWriter::expand_file_mapping() {
-    std::size_t new_size = current_file_size_ + kChunkSize;
+    std::size_t new_size = current_file_size_ + chunk_size_;
     
 #if defined(__APPLE__)
     fstore_t store{};
     store.fst_flags = F_ALLOCATECONTIG;
     store.fst_posmode = F_PEOFPOSMODE;
     store.fst_offset = 0;
-    store.fst_length = static_cast<off_t>(kChunkSize);
+    store.fst_length = static_cast<off_t>(chunk_size_);
     if (fcntl(fd_, F_PREALLOCATE, &store) == -1) {
         store.fst_flags = F_ALLOCATEALL;
         if (fcntl(fd_, F_PREALLOCATE, &store) == -1) {
@@ -109,7 +127,7 @@ void WalWriter::expand_file_mapping() {
          throw std::system_error(errno, std::generic_category(), "ftruncate failed on expansion");
     }
 #else
-    if (posix_fallocate(fd_, current_file_size_, kChunkSize) != 0) {
+    if (posix_fallocate(fd_, current_file_size_, chunk_size_) != 0) {
         if (::ftruncate(fd_, new_size) < 0) {
             throw std::system_error(errno, std::generic_category(), "ftruncate failed on expansion");
         }
@@ -144,7 +162,7 @@ void WalWriter::expand_file_mapping() {
     mapped_ptr_ = new_ptr;
     
     // Pre-fault new memory
-    prefault_memory(mapped_ptr_ + current_file_size_, kChunkSize);
+    prefault_memory(mapped_ptr_ + current_file_size_, chunk_size_);
     
     current_file_size_ = new_size;
 }
@@ -178,54 +196,53 @@ void WalWriter::consumer_loop() {
     auto last_flush_time = steady_clock::now();
 
     while (running_.load(std::memory_order_acquire)) {
-        // Batch drain (live path): one acquire load of the producer's head_, plain
-        // slot reads, then ONE release store of tail_ for the whole batch. The old
-        // per-event try_peek()+ack published tail_ per event, which stole the
-        // cache line the tick thread polls on every WAL push (cross-core miss per
-        // tick), and also paid a locked RMW (events_written_.fetch_add) per event.
-        const std::size_t avail = ringbuffer_->consumer_available();
+        // Batch drain (live path): one acquire load of the producer's head_, plain slot
+        // reads, then ONE release store of tail_ for the whole batch (see drain_batch()).
+        if (drain_batch() != 0) continue;
 
-        if (avail == 0) {
-            _mm_pause(); // Backoff
+        _mm_pause();  // Backoff
 
-            // The idle-flush clock is only read when the ring is empty, so the
-            // busy path never pays for steady_clock::now().
-            auto now = steady_clock::now();
-            if (duration_cast<milliseconds>(now - last_flush_time).count() >= 10) {
-                flush_to_disk();
-                last_flush_time = now;
-            }
-            continue;
-        }
-
-        bool critical = false;
-        for (std::size_t i = 0; i < avail; ++i) {
-            const WalEvent* event_ptr = ringbuffer_->peek_at(i);
-
-            // Check capacity
-            if (write_offset_ + sizeof(WalEvent) > current_file_size_) {
-                expand_file_mapping();
-            }
-
-            // Copy event to WAL
-            std::memcpy(mapped_ptr_ + write_offset_, event_ptr, sizeof(WalEvent));
-            write_offset_ += sizeof(WalEvent);
-
-            critical |= (event_ptr->type == EventType::TRADE_EXECUTION ||
-                         event_ptr->type == EventType::ORDER_SUBMIT);
-        }
-        events_written_.fetch_add(avail, std::memory_order_relaxed);  // one RMW per batch
-
-        // Ack the whole batch with a single store.
-        ringbuffer_->pop_consumer_acked_n(avail);
-
-        // A critical event anywhere in the batch forces a flush after the batch
-        // (one flush per batch instead of one syscall per critical event).
-        if (critical) {
+        // The idle-flush clock is only read when the ring is empty, so the busy path
+        // never pays for steady_clock::now().
+        auto now = steady_clock::now();
+        if (duration_cast<milliseconds>(now - last_flush_time).count() >= 10) {
             flush_to_disk();
-            last_flush_time = steady_clock::now();
+            last_flush_time = now;
         }
     }
+
+    // stop() was requested: write out whatever the producer queued before that.
+    while (drain_batch() != 0) {
+    }
+}
+
+std::size_t WalWriter::drain_batch() {
+    const std::size_t avail = ringbuffer_->consumer_available();
+    if (avail == 0) return 0;
+
+    bool critical = false;
+    for (std::size_t i = 0; i < avail; ++i) {
+        const WalEvent* event_ptr = ringbuffer_->peek_at(i);
+
+        if (write_offset_ + sizeof(WalEvent) > current_file_size_) {
+            expand_file_mapping();
+        }
+
+        std::memcpy(mapped_ptr_ + write_offset_, event_ptr, sizeof(WalEvent));
+        write_offset_ += sizeof(WalEvent);
+
+        critical |= (event_ptr->type == EventType::TRADE_EXECUTION ||
+                     event_ptr->type == EventType::ORDER_SUBMIT);
+    }
+    events_written_.fetch_add(avail, std::memory_order_relaxed);  // one RMW per batch
+
+    // Ack the whole batch with a single store.
+    ringbuffer_->pop_consumer_acked_n(avail);
+
+    // A critical event anywhere in the batch forces a flush after the batch
+    // (one flush per batch instead of one syscall per critical event).
+    if (critical) flush_to_disk();
+    return avail;
 }
 
 std::uint64_t WalWriter::events_written() const noexcept {
